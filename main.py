@@ -48,7 +48,7 @@ SCORE_LIEN = -12
 GRADE_A, GRADE_B, GRADE_C = 88, 74, 55
 
 # Минимальная длина описания, при которой NLP-разбор имеет смысл
-MIN_DESCRIPTION_CHARS = 25
+MIN_DESCRIPTION_CHARS = 10
 
 # Демо-лента объявлений (г. Астана). Это демонстрационные данные для показа
 # сценария «выбрать объявление → анализ»; в рабочей версии ленту наполняет парсер.
@@ -92,7 +92,7 @@ DEMO_LISTINGS = [
      "ru": {"title": "4-комнатная, Highvill Ishim",
             "desc": "Дизайнерский ремонт, панорамные окна, мебель остаётся. Цена окончательная, без торга."},
      "en": {"title": "4-room apartment, Highvill Ishim",
-            "desc": "Designer renovation, panoramic windows, furniture stays. Fixed price."}},
+            "desc": "Designer renovation, large windows, furniture stays. Fixed price."}},
     {"id": 9, "district": "Nura District", "rooms": 2, "area_sqm": 63, "price_usd": 74000, "img": None,
      "ru": {"title": "2-комнатная, ЖК Grand Park",
             "desc": "Срочно, переезд в другой город. Стандартное состояние. Торг."},
@@ -134,7 +134,7 @@ def init_db(retries: int = 15, delay: float = 2.0):
     conn = None
     for attempt in range(1, retries + 1):
         try:
-            conn = psycopg2.connect(DATABASE_URL)
+            conn = psycopg2.connect(DATABASE_URL, connect_timeout=5)
             break
         except Exception as e:
             print(f"DB not ready (attempt {attempt}/{retries}):", e)
@@ -191,8 +191,8 @@ if os.path.isdir(STATIC_DIR):
 class ListingInput(BaseModel):
     title: str = Field(min_length=1, max_length=200)
     district: str
-    area_sqm: float = Field(gt=0, le=2000)
-    price_usd: float = Field(gt=0)
+    area_sqm: float = Field(ge=1, le=2000)
+    price_usd: float = Field(gt=0, le=10_000_000)
     raw_description: str = Field(max_length=5000)
     rooms: Optional[int] = Field(default=None, ge=1, le=10)
 
@@ -268,8 +268,194 @@ def ml_predict(text: str):
     return {lab: float(p) for lab, p in zip(meta["labels"], probs)}
 
 
+# ---------------------------------------------------------------------
+# Проверка контекста поверх нейросети (модель не переобучается):
+#  • «Недостатки» засчитываются, только если в тексте есть слово-признак недостатка
+#    без отрицания — так нейтральные фразы («квартира с балконом») не получают −5%;
+#  • «подходит под ипотеку», «возможна ипотека» — это способ оплаты, а не залог;
+#  • отрицания: «не срочно», «не дизайнерский ремонт», «не требует ремонта».
+# Длинный текст, который не помещается в окно модели, читается по частям,
+# по каждому фактору берётся максимальная уверенность.
+# ---------------------------------------------------------------------
+_KZ_LOWER = str.maketrans({"ә": "а", "ғ": "г", "қ": "к", "ң": "н", "ө": "о",
+                           "ұ": "у", "ү": "у", "һ": "х", "і": "и"})
+
+
+def _norm(text: str) -> str:
+    """Нижний регистр; казахские буквы → близкие русские (только для словарных проверок)."""
+    return text.lower().translate(_KZ_LOWER)
+
+
+_CLAUSE_END = re.compile(r"[.,;:!?\n—–]")
+_NEG_BEFORE = re.compile(
+    r"(?:^|\s)(?:нет|без|не|ни|никаких|отсутств\w*|no|not|without|zero|never|free\s+of)\s+(?:[\w-]+\s+){0,2}$")
+_NEG_AFTER = re.compile(
+    r"^(?:\w*-free\b|[\w-]*(?:\s+[\w-]+){0,3}?\s+(?:нет|не\s+было|не\s+обнаружен\w*|отсутству\w*|жок|емес|none)\b)")
+
+
+def _negated(tn: str, start: int, end: int) -> bool:
+    """Есть ли отрицание рядом со словом в той же части предложения."""
+    before = _CLAUSE_END.split(tn[max(0, start - 40):start])[-1]
+    after = _CLAUSE_END.split(tn[end:end + 30])[0]
+    return bool(_NEG_BEFORE.search(" " + before) or _NEG_AFTER.search(after))
+
+
+def _find(pattern, tn: str, skip_negated: bool = False) -> bool:
+    for mt in pattern.finditer(tn):
+        if not (skip_negated and _negated(tn, mt.start(), mt.end())):
+            return True
+    return False
+
+
+# Слова-признаки недостатков (RU / KZ без спецбукв / EN)
+_DEFECT_CUES = re.compile(
+    r"недостат|дефект|минус|проблем|изъян|таракан|клоп|жуч|насеком|муравь|\bмол[ьи]\b|\bмыш[иьей]|крыс|"
+    r"плесен|грибок|сырост|\bсыро\b|влажн|конденсат|проте[кч]|теч[её]т|\bтечь|утечк|подт[её]к|затоп|затап|подтоп|потоп|"
+    r"трещин|облуп|отслаива|осыпа|отвалива|шумн|шумят|слышимост|сквозня|дует|продува|"
+    r"холодно|холодн\w*\s+(?:квартир|комнат|зим|пол)|плохо\s+гре|не\s+гре|запах|\bвон[ья]|воня|"
+    r"ржав|гни[лю]|ветх|аварийн|сломан|неисправ|не\s+работа(?:ет|ют)\b|засор|(?:слаб|плох|низк)\w*\s+напор|"
+    r"напор\w*\s+(?:слаб|плох|низк)|скрип|\bкрив|\bщел[иь]\b|грязн|стар\w*\s+(?:сантехник|проводк|труб|окн)|"
+    r"кемшилик|кемистик|\bакау|маселе|кандала|коныз|тышкан|егеукуйрык|когер|ылгал|дымкыл|\bагып|сызат|"
+    r"жарылг|шулы|\bиис|бузылг|бузык|истемейди|ескирг|"
+    r"defect|drawback|downside|\bminus|\bcons\b|problem|issue|\bflaws?\b|\bflawed\b|cockroach|roach|bed\s?bug|\bbugs?\b|insect|"
+    r"\bpests?\b|\bmice\b|\bmouse\b|\brats?\b|\bmou?ldy?\b|mildew|damp|humid|moist|leak|crack|noisy|noise|\bloud|"
+    r"smell|odou?r|stink|draft|draught|cold\s+in\s+winter|it'?s\s+cold|broken|\brust(?:y|ed)?\b|peeling|flood|sewage|"
+    r"clog|(?:low|poor|bad|weak|terrible)\s+water\s+pressure|water\s+pressure\s+(?:is\s+)?(?:low|poor|bad|weak|terrible)|"
+    r"heating\s+(?:\w+\s+)?(?:barely|doesn|does\s+not|is\s+bad|poor|weak|broken)|poor\s+heating|no\s+heating|"
+    r"creak|\bworn|old\s+(?:pipes|wiring|windows)|needs?\s+fixing|not\s+working|doesn'?t\s+work")
+# Ипотека как способ оплаты («подходит под ипотеку»), а не залог
+_MORTGAGE_OK = re.compile(
+    r"подход\w*\s+под\s|подойд[её]т\s+под\s|под\s+ипотеку|\bв\s+ипотеку|"
+    r"(?:возможн|доступн|рассмотр|рассматрива|принима|одобр)\w*\s+(?:[\w-]+\s+){0,2}?ипотек|"
+    r"ипотек\w*\s+(?:[\w-]+\s+)?(?:возможн|подход|рассматрива|доступн|принима|одобр)|"
+    r"(?:купить|приобрести|покупк\w*|оформить)\s+(?:[\w-]+\s+){0,2}?(?:в\s+|по\s+|через\s+)?ипотек|"
+    r"отбасы|7\s*-\s*20\s*-\s*25|баспана|ипотекага\b|ипотекамен\b|ипотека\s+мумкин|"
+    r"mortgage[- ]?(?:friendly|eligible|ready|approved|available|possible|ok)\b|"
+    r"(?:eligible|suitable|approved|available|qualif\w*|ready)\s+(?:\w+\s+)?for\s+(?:a\s+)?mortgage|"
+    r"(?:buy|purchase|bought|purchased|financ\w*)\s+(?:\w+\s+){0,3}?(?:with|via|through)\s+(?:a\s+)?mortgage|"
+    r"mortgages?\s+(?:is\s+|are\s+)?(?:possible|available|accepted|welcome|considered)|"
+    r"(?:accept|consider)\w*\s+(?:\w+\s+)?mortgages?")
+# Настоящий залог / обременение — при нём «залог» не снимается
+_ENCUMBRANCE = re.compile(
+    r"в\s+ипотеке|под\s+ипотекой|в\s+залоге|под\s+залогом|залог\w*\s+(?:у|в)\s+банк|обремен|"
+    r"ипотек\w*\s+не\s+погаш|(?:остаток|долг|задолженност\w*)\s+(?:[\w-]+\s+)?по\s+ипотек|в\s+кредите|арест|"
+    r"ипотекада|кепилде|кепилге|ауыртпалык|"
+    r"under\s+(?:a\s+|the\s+)?mortgage|\bmortgaged\b|\blien\b|encumb|\bpledged?\b|"
+    r"outstanding\s+(?:\w+\s+)?(?:mortgage|loan|debt)")
+_URGENT_NEG = re.compile(
+    r"\bне\s*срочн|\bнесрочн|\bбез\s+спешки|\bбез\s+срочност|\bне\s+(?:спеш|тороп)\w*|"
+    r"шугыл\w*\s+(?:\w+\s+)?емес|асыгыс\w*\s+(?:\w+\s+)?емес|асыкпа|"
+    r"\bnot\s+(?:an?\s+|very\s+)?urgent|\bnon-?urgent|\bno\s+(?:rush|hurry|urgency)|\bnot\s+in\s+a\s+(?:rush|hurry)|"
+    r"\bin\s+no\s+(?:rush|hurry)")
+_DESIGNER_NEG = re.compile(
+    r"\b(?:не|без|нет)\s+дизайнерск|дизайнерск\w*\s+(?:ремонт\w*\s+)?(?:нет|отсутств)|"
+    r"дизайнер\w*\s+(?:\w+\s+)?емес|"
+    r"\bnot\s+(?:a\s+|an\s+)?designer|\bno\s+designer|\bwithout\s+(?:a\s+)?designer|\bnon-?designer")
+_ROUGH_NEG = re.compile(
+    r"\bне\s+(?:требует|нуждается)\s+(?:в\s+)?(?:ремонт|вложени)|ремонт\s+не\s+(?:требуется|нужен)|\bбез\s+вложений|"
+    r"заезжай\s+и\s+живи|заходи\s+и\s+живи|"
+    r"жондеу\w*\s+(?:\w+\s+)?(?:кажет\s+етпейди|кажет\s+емес|керек\s+емес)|"
+    r"no\s+repairs?\s+(?:needed|required)|(?:doesn'?t|does\s+not)\s+need\s+(?:any\s+)?(?:repair|renovation|work)|"
+    r"move-?in\s+ready|ready\s+to\s+move\s+in")
+
+
+# Однозначные слова-недостатки: засчитываются, даже если модель их пропустила
+_STRONG_DEFECT = re.compile(
+    r"недостат|дефект|таракан|клоп|жуч[ок]|плесен|грибок|сырост|\bсыро\b|проте[кч]|затоп|затап|подтоп|"
+    r"трещин|шумн|сквозня|продува|ржав|гнил|аварийн|ветх|"
+    r"кемшилик|акау|кандала|когер|ылгал|сызат|шулы|"
+    r"defect|drawback|downside|cockroach|\broach|bed\s?bug|infest|\bpests?\b|\bmou?ldy?\b|mildew|"
+    r"\bdamp(?:ness)?\b|\bleak|\bcrack|noisy|draft?y\b|draughty|\brust(?:y|ed)?\b|\brott?en\b|"
+    r"(?:слаб|плох|низк)\w*\s+напор|напор\w*\s+(?:слаб|плох|низк)|плохо\s+гре|(?:батаре|радиатор)\w*\s+не\s+гре|"
+    r"(?:low|poor|bad|weak|terrible)\s+water\s+pressure|water\s+pressure\s+(?:is\s+)?(?:low|poor|bad|weak|terrible)|"
+    r"heating\s+(?:\w+\s+)?(?:barely|doesn|does\s+not|is\s+bad|poor|weak|broken)|poor\s+heating")
+
+
+# Без упоминания темы в тексте фактор не засчитывается (залог, мебель, ремонт)
+_LIEN_CUES = re.compile(r"залог|ипотек|обремен|кредит|\bбанк|арест|долг|кепил|ауыртпалык|несие|"
+                        r"lien|mortgag|pledg|encumb|\bloan|(?<!left )(?<!right )(?<!river )\bbank|\bdebt|\bcredit|\barrest")
+_FURN_CUES = re.compile(r"мебел|меблир|техник|гарнитур|шкаф|диван|кроват|\bпуст|голые|жихаз|жабдык|"
+                        r"furnitur|furnish|applianc|\bempty\b|\bbare\b|sofa|wardrobe|\bbeds?\b")
+_RENO_CUES = re.compile(r"дизайн|ремонт|отделк|евро|авторск|люкс|премиум|интерьер|жондеу|"
+                        r"design|renovat|remodel|refurbish|luxur|premium|interior|finish|makeover")
+
+
+def has_defect_cue(text: str) -> bool:
+    return _find(_DEFECT_CUES, _norm(text), skip_negated=True)
+
+
+def has_strong_defect_cue(text: str) -> bool:
+    return _find(_STRONG_DEFECT, _norm(text), skip_negated=True)
+
+
+def mortgage_ok_only(text: str) -> bool:
+    """«Подходит под ипотеку» без признаков настоящего залога."""
+    tn = _norm(text)
+    return bool(_MORTGAGE_OK.search(tn)) and not _find(_ENCUMBRANCE, tn, skip_negated=True)
+
+
+def urgent_negated(text: str) -> bool:
+    return bool(_URGENT_NEG.search(_norm(text)))
+
+
+def designer_negated(text: str) -> bool:
+    return bool(_DESIGNER_NEG.search(_norm(text)))
+
+
+def rough_negated(text: str) -> bool:
+    return bool(_ROUGH_NEG.search(_norm(text)))
+
+
+def apply_context_guards(text: str, p: dict) -> dict:
+    """Обнуляет вероятность фактора, если контекст его отрицает или тема не упомянута."""
+    tn = _norm(text)
+    if not has_defect_cue(text):
+        p["defects"] = 0.0
+    if not _LIEN_CUES.search(tn) or mortgage_ok_only(text):
+        p["lien"] = 0.0
+    if not _FURN_CUES.search(tn):
+        p["furnished"] = p["unfurnished"] = 0.0
+    if not _RENO_CUES.search(tn):
+        p["designer"] = 0.0
+    if urgent_negated(text):
+        p["urgent"] = 0.0
+    if designer_negated(text):
+        p["designer"] = 0.0
+    if rough_negated(text):
+        p["rough"] = 0.0
+    return p
+
+
+def _split_long_text(text: str, max_chars: int = 300, max_chunks: int = 20):
+    """Короткий текст — целиком, как раньше; длинный — частями по предложениям."""
+    sess, tok, meta = _ML
+    enc = tok.encode(text.translate(_KZ_MAP) if meta.get("normalize_kz", True) else text)
+    if not enc.overflowing:
+        return [text]
+    parts = [s.strip() for s in re.split(r"(?<=[.!?…;])\s+|\n+", text) if s.strip()]
+    chunks, cur = [], ""
+    for s in parts:
+        if cur and len(cur) + 1 + len(s) > max_chars:
+            chunks.append(cur)
+            cur = s
+        else:
+            cur = f"{cur} {s}".strip()
+    if cur:
+        chunks.append(cur)
+    return chunks[:max_chunks] or [text]
+
+
+def ml_predict_text(text: str):
+    """Вероятности факторов для объявления: части текста + проверка контекста."""
+    best = None
+    for chunk in _split_long_text(text):
+        p = apply_context_guards(chunk, ml_predict(chunk))
+        best = p if best is None else {k: max(v, p[k]) for k, v in best.items()}
+    return best
+
+
 def ml_extract_entities(text: str):
-    p = ml_predict(text)
+    p = ml_predict_text(text)
     meta = _ML[2]
     e = {"renovation": "Стандартное состояние", "renovation_key": "standard", "urgency": False,
          "negotiable": False, "lien_risk": False, "furnished": False, "defects": False, "factors": [],
@@ -310,6 +496,10 @@ def ml_extract_entities(text: str):
     if p.get("defects", 0) >= ML_THRESHOLD:
         e["defects"] = True
         add("defects", "Недостатки", "−5% к цене", "negative", p["defects"])
+    elif has_strong_defect_cue(text):  # явное слово-недостаток, которое модель пропустила
+        e["defects"] = True
+        e["factors"].append({"code": "defects", "label": "Недостатки", "impact": "−5% к цене",
+                             "type": "negative", "confidence": None})
     li = pick("lien", "no_lien")
     if li == "lien":
         e["lien_risk"] = True
@@ -352,7 +542,7 @@ def rules_extract_entities(text: str):
     not_needing_repair = re.search(
         r"(не\s+(требует|нуждается)\s+(в\s+)?ремонт|no\s+repairs?\s+needed|does\s*n[o']?t\s+need\s+repair)", t)
     if _has_any(t, ["авторск", "дизайнер", "евроремонт", "свежий ремонт", "новый ремонт",
-                    "designer", "luxury", "fresh renovation", "newly renovated"]):
+                    "designer", "luxury", "fresh renovation", "newly renovated"]) and not designer_negated(text):
         entities["renovation"] = "Свежий дизайнерский ремонт"
         entities["renovation_key"] = "designer"
         add("designer_renovation", "Дизайнерский ремонт", "+12% к цене", "positive")
@@ -364,7 +554,7 @@ def rules_extract_entities(text: str):
         add("rough_finish", "Черновая отделка", "−15% к цене", "negative")
 
     # --- Срочность ---
-    if _has_any(t, ["срочн", "переезд", "быстр", "urgent", "relocat", "quick sale"]):
+    if _has_any(t, ["срочн", "переезд", "быстр", "urgent", "relocat", "quick sale"]) and not urgent_negated(text):
         entities["urgency"] = True
         add("urgent_sale", "Срочная продажа", "Сильная позиция покупателя", "positive")
 
@@ -399,7 +589,8 @@ def rules_extract_entities(text: str):
     has_no_lien = _has_any(t, ["без залог", "не в залог", "обременений нет", "без обременен",
                                "чистая продажа", "no lien", "no encumbrance", "free of encumbrance",
                                "clean title", "not pledged"])
-    if _has_any(t, ["залог", "ипотек", "обременен", "lien", "mortgage", "pledge", "encumbr"]) and not has_no_lien:
+    if (_has_any(t, ["залог", "ипотек", "обременен", "lien", "mortgage", "pledge", "encumbr"]) and not has_no_lien
+            and not mortgage_ok_only(text)):
         entities["lien_risk"] = True
         add("lien_risk", "Залог / ипотека в банке", "Юридический риск (−12 к индексу)", "negative")
     elif has_no_lien:
@@ -545,7 +736,7 @@ def auth_register(body: AuthInput):
     if not EMAIL_RE.match(email):
         raise HTTPException(status_code=422, detail="bad_email")
     try:
-        conn = psycopg2.connect(DATABASE_URL)
+        conn = psycopg2.connect(DATABASE_URL, connect_timeout=5)
         cur = conn.cursor()
         cur.execute("SELECT 1 FROM users WHERE email = %s", (email,))
         if cur.fetchone():
@@ -569,7 +760,7 @@ def auth_login(body: AuthInput):
     email = body.email.strip().lower()
     _check_rate(email)
     try:
-        conn = psycopg2.connect(DATABASE_URL)
+        conn = psycopg2.connect(DATABASE_URL, connect_timeout=5)
         cur = conn.cursor()
         cur.execute("SELECT id, password_hash FROM users WHERE email = %s", (email,))
         row = cur.fetchone()
@@ -592,7 +783,7 @@ def auth_me(authorization: Optional[str] = Header(None)):
     if uid is None:
         raise HTTPException(status_code=401, detail="not_authenticated")
     try:
-        conn = psycopg2.connect(DATABASE_URL)
+        conn = psycopg2.connect(DATABASE_URL, connect_timeout=5)
         cur = conn.cursor()
         cur.execute("SELECT email FROM users WHERE id = %s", (uid,))
         row = cur.fetchone()
@@ -636,7 +827,7 @@ def analyze_listing(
     uid = current_user_id(authorization)
     if persist and uid is not None:  # гости могут считать оценку, но в журнал она не пишется
         try:
-            conn = psycopg2.connect(DATABASE_URL)
+            conn = psycopg2.connect(DATABASE_URL, connect_timeout=5)
             cur = conn.cursor()
             cur.execute("""
                 INSERT INTO analyzed_listings (title, district, area_sqm, price_usd, score, grade, ai_summary, user_id)
@@ -687,7 +878,7 @@ def get_history(authorization: Optional[str] = Header(None)):
     if uid is None:
         raise HTTPException(status_code=401, detail="not_authenticated")
     try:
-        conn = psycopg2.connect(DATABASE_URL, cursor_factory=RealDictCursor)
+        conn = psycopg2.connect(DATABASE_URL, connect_timeout=5, cursor_factory=RealDictCursor)
         cur = conn.cursor()
         cur.execute("""
             SELECT id, title, district, area_sqm, price_usd, score, grade, ai_summary,
